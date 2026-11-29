@@ -1,0 +1,143 @@
+# AWS Context Ontology Accelerator と NVIDIA Auto Ontology の関係調査
+
+調査日: 2026-11-29
+
+| 対象 | 調査したコミット |
+| --- | --- |
+| [aws/context-ontology-accelerator](https://github.com/aws/context-ontology-accelerator)（以下 COA） | `5dd33d7`（2026-11-19、`VERSION` 0.3.11） |
+| [NVIDIA/auto-ontology](https://github.com/NVIDIA/auto-ontology)（以下 NAO） | `6725131`（2026-11-29、最新タグ v1.3.0） |
+| [apache/ossie](https://github.com/apache/ossie)（交換規格） | `4d70c2a`（2026-11-28） |
+| [apache/ossie-converters](https://github.com/apache/ossie-converters) | `ad1905e`（2026-11-27） |
+
+---
+
+## 1. 結論
+
+**両者は中核機能が重なっているため、同じ役割に両方を置くと競合（二重管理）になる。一方で、設計思想と得意領域ははっきり違うので、役割やデータ領域を分ければ補完し合える。共存はできる。ただし、現時点では両者を直接つなぐ公式の連携手段はない。**
+
+- **重なる部分（競合）**: 構造化DBのメタデータからLLMでオントロジー（意味層）を自動生成し、人がレビュー・承認して、自然言語→SQLで回答し、MCPでエージェントに提供する。この流れは両者とも同じ。
+- **違う部分（補完）**
+  - COA: 「AWS上の統制されたナレッジ基盤」。OWL 2による形式オントロジー、推論、SPARQL/仮想ナレッジグラフ、非構造化文書のGraphRAG、Lake FormationやCedarによるガバナンスを持つ。
+  - NAO: 「クラウド非依存で、構造化データ分析の精度を重視した自動オントロジー生成器と回答エージェント」。データで裏付けを取るFK推論、クエリ履歴からの指標抽出、text-to-SQLベンチマークで上位、Ossieでのポータビリティを持つ。
+- **相互運用の実態**: 両者とも同じ系譜の交換規格「OSI / Apache Ossie」に対応していると明記している。しかし、COAは改名前の**OSI v1.0に固定**され、NAOは**現行のOssie 0.3.0.dev0**を前提にしている。その間に破壊的変更があるため、**互いのエクスポートファイルはそのままでは読み込めない**（§5、コードで確認）。
+
+---
+
+## 2. 概要比較
+
+| 観点 | COA（AWS） | NAO（NVIDIA） |
+| --- | --- | --- |
+| 位置づけ | AWS向けのセマンティック・コンテキスト層（プラットフォーム） | エンタープライズのメタデータからオントロジーを自動構築するオープンライブラリ。README上で「顧客が既に持つセマンティックモデルを補完する」と自らを位置づけている |
+| ワークフロー | Scan → Model → Metrics → Serve | Generate（ingest → compile → certify） → Answer |
+| オントロジーの表現 | **OWL 2 / Turtle**、R2RMLマッピング、Neptuneに格納（名前空間ごとの名前付きグラフ） | Term / Column attribute / SQL attribute / Semantic FK を **Postgres + pgvector** に格納（OWLではない実務的な意味層） |
+| 推論・グラフ | HermiT / ELK による推論、Ontop による VKG（SPARQL→SQL）、openCypher のレキシカルグラフ | 形式的推論・SPARQLはなし。JOINパスの探索が中心 |
+| 外部オントロジー | FIBO や Schema.org などへのグラウンディング（`rdfs:subClassOf` / `skos:*Match`）、Turtle / RDF/XML / OWL/XML / JSON-LD のアップロード | Ossie YAML（セマンティックモデル + オントロジー + マッピング）のインポート/エクスポート |
+| 非構造化データ | **あり**（PDF/Word/MD/TXT → Textract/Unstructured → GraphRAG → Neptune + OpenSearch） | **なし**（構造化DBのみ） |
+| 回答方式 | 3層: Tier1 = 統制メトリクス（LLMなし）、Tier2 = NL→SQL / NL→SPARQL、Tier3 = ベクトル + グラフ + LLM合成 | ReAct型 text-to-SQL エージェント（`retrieve` / `run_sql` / `submit`）と `check_answerable` |
+| 精度の訴求 | 統制メトリクスによる決定的回答、SQLファイアウォール | BIRD-Interact と BEAVER のリーダーボード1位（README記載の自己申告） |
+| LLM | Amazon Bedrock（既定は Anthropic Claude 系のモデルID）、Cohere Embed v4 | NVIDIA NIM（Nemotron）または**任意のOpenAI互換エンドポイント**。REASONING / NON_REASONING / EMBED / RERANK の4ロール |
+| データソース | Glue、JDBC（PostgreSQL / Redshift / MySQL / SQL Server / Oracle / Snowflake）、Databricks、Athenaカスタムコネクタ、Neptune RDF/SPARQL、S3文書 | PostgreSQL、MySQL、Databricks、Snowflake、ClickHouse、Trino、BigQuery、Kyuubi、HeavyDB、DuckDB、SQLite |
+| 実行基盤 | **AWSアカウント内のみ**（CDK、Step Functions、ECS/Fargate、Bedrock AgentCore、DynamoDB、DataZone、OpenSearch Serverless など） | Docker Compose / Helm（任意のKubernetes）。**クラウド非依存** |
+| 認証・認可 | Cognito / OIDC / SAML、Cedarポリシー、名前空間RBAC、SQLファイアウォール、Lake Formation | Better Auth、SSO、APIトークン、RBAC、Vault（任意）。内部ポート3001/3002は無認証のため、プライベートネットワークに置く必要がある |
+| MCPツール | 6種: `list_metrics`、`describe_schema`、`query`、`translate_sparql`、`rag_retrieval`、`graph_traversal` | 読み取り専用の9種: `check_readiness`、`search_terms`、`get_term`、`get_term_columns`、`get_term_sql_attributes`、`get_sql_attribute`、`describe_table`、`check_answerable`、`ask_question` |
+| 成熟度・運営 | 0.3.x。**読み取り専用ミラーでPRは受け付けない**（Issueのみ） | v1.3.0。外部からのPR・連携リクエストを歓迎 |
+| ライセンス | Apache-2.0（依存の owlready2 は LGPL-3.0） | Apache-2.0 |
+
+---
+
+## 3. 重なる部分（競合になる領域）
+
+同じデータベース群に両方を導入すると、次の機能が重複します。
+
+| 機能 | COA | NAO |
+| --- | --- | --- |
+| スキーマからの意味付けの自動生成 | Enrichment（Bedrock）で説明・同義語・用語集を生成 → Ontology Induction | Semantic Compilation（説明・Term・同義語・FK推論） |
+| 人によるレビュー | Data Steward による `PENDING_REVIEW → APPROVED`、Proposal の承認 | Certify（認定済みマーク） |
+| 業務指標の統制 | Metrics（完全なSELECT文、方言別SQL、`ontology_concepts` との紐付け） | SQL attribute / Custom analysis |
+| 自然言語→SQL | Tier2 | ReAct エージェント |
+| エージェントへの提供 | MCP サーバー（AgentCore上） | MCP サーバー（FastMCP） |
+| 共通するソース | PostgreSQL、MySQL、Snowflake、Databricks | 同左 |
+
+**ここに両方を置くと、両者が解消しようとしている「同じ『売上』が複数箇所で別々に定義される」問題を、自分たちで作り出すことになります。** 同じ領域では、どちらを「正（system of record）」にするかを決める必要があります。
+
+---
+
+## 4. 補完になる部分
+
+| 片方にしかない強み | 持っている側 |
+| --- | --- |
+| 非構造化文書のナレッジグラフ化（GraphRAG）と文書↔テーブルのブリッジ | COA |
+| OWL 2の形式オントロジー、推論、SPARQL、既存RDFストアの取り込み | COA |
+| FIBO や Schema.org など業界標準オントロジーへのグラウンディング | COA |
+| Lake Formation、Cedar、SQLファイアウォールによるAWSネイティブの統制 | COA |
+| Redshift、Glue/Athena、Oracle、SQL Server、Athena Federation 経由の任意ソース | COA |
+| クラウド非依存（オンプレ、他クラウド、GPU環境）でのデプロイ | NAO |
+| 実データで裏付けを取るFK推論、クエリ履歴からの指標抽出、テーブルファミリーの検出 | NAO |
+| ベンチマークで上位の text-to-SQL エージェントと、回答可能性の判定（`check_answerable`） | NAO |
+| BigQuery、ClickHouse、Trino、DuckDB など | NAO |
+| NIM / OpenAI互換モデルを選べること（Bedrock 非依存） | NAO |
+| KumoRFM による予測（任意） | NAO |
+| Ossie によるベンダー中立なエクスポート（現行仕様準拠） | NAO |
+
+---
+
+## 5. 相互運用の実態（Apache Ossie / OSI）
+
+### 5.1 両者とも「同じ規格」を名乗っている
+
+- COA の `external-docs/content/metrics.md` には、次のように書かれています。
+  > the schema originally published as **Open Semantic Interchange (OSI)**, now developed at the Apache Software Foundation as **Apache Ossie (incubating)** … Ontology Accelerator's importer/exporter currently targets OSI v1.0, predating the Ossie rename
+- NAO はメトリクス、データセット、リレーションに加えて、オントロジー層とマッピングまでを Ossie YAML でインポート/エクスポートします（`auto_ontology/server/model_interchange/service.py`）。変換には apache/ossie-converters の `nvidia/` コンバータを使い、`pyproject.toml` でコミットを固定しています。
+- ossie-converters には NVIDIA 用のコンバータがありますが、**COA 用はありません**。
+
+### 5.2 そのまま渡すと互いに読み込めない（コードで確認）
+
+| 項目 | COA（`packages/metric-service/src/coa_metrics/osi_parser.py`、`validator.py`） | 現行 Ossie / NAO コンバータ（`ossie-converters/nvidia/.../native_converter.py`） |
+| --- | --- | --- |
+| バージョン表記 | ルートに `osi_spec_version: "1.0"` が必須で、完全一致しないとエラー | ルートに `version: 0.3.0.dev0`。0.3.x 系以外はエラー |
+| ルートのキー | `osi_spec_version`、`datasets`、`metrics` | `version`、`name`（必須）、`description`、`ai_context`、`datasets`、`relationships`、`metrics`、`nonportable_extensions`。**それ以外のキーはエラー** |
+| ベンダー拡張 | `custom_extensions`（`vendor_name: COA`） | `nonportable_extensions`。Ossie #522（2026-11-10）で改名された破壊的変更で、**旧名は検証を通らない** |
+| メトリクス式 | **完全な SELECT 文が必須**。`SUM(orders.total)` のような集計断片は 400 で拒否される（`check_select_shape`） | データセットのフィールドを参照する**集計式**（例: `SUM(orders.subtotal) / COUNT(DISTINCT customers.customer_id)`） |
+| データセット | データソースとの紐付けにだけ使う（`data_source_id`） | `source` が `database.schema.table` に解決できないとエラー |
+| 交換範囲 | メトリクスのみ | セマンティックモデル全体（+ オントロジー + マッピング） |
+
+この結果、次のようになります。
+
+- **NAO → COA**: `osi_spec_version` が無いためパースで失敗します。この行を足したとしても、メトリクス式が完全な SELECT ではないため、COA の検証で拒否されます。
+- **COA → NAO**: ルートの `osi_spec_version` が未対応キーとしてエラーになり、`version` と `name` も欠けているため失敗します。また NAO コンバータは、Ossie→NAO の変換で `ai_context`、同義語、カスタム拡張を落とします（コンバータ README の Limitations に記載）。
+
+> 注: この判定は両者のパーサとバリデータのソースコードを静的に読んで得たものです。サンドボックスでは、ダウンロードしたコードを実行する動作検証が許可されなかったため、実際の変換はまだ試していません。
+
+### 5.3 オントロジー（OWL）同士の連携
+
+- COA は `DownloadOntology` API で**Turtle**を出力でき、Turtle / RDF/XML / JSON-LD を取り込めます。
+- NAO は OWL/RDF を直接は扱いません。Ossie のオントロジー層は `iri` フィールドで OWL/RDF の語彙と対応付けられる設計ですが、NAO はそれを OWL として出力しません。
+- 理論上は「NAO → Ossie オントロジー → LinkML（ossie-converters の `linkml/`）→ OWL → COA にアップロードしてグラウンディング対象にする」という経路が組めます。ただし、各段階でロスがあり（LinkML コンバータ自身が非対応の機能を明記している）、**公式に検証された経路ではありません**。
+
+---
+
+## 6. 共存パターン
+
+| # | パターン | 実現性 | 注意点 |
+| --- | --- | --- | --- |
+| A | **データ領域で分ける**: AWS内のデータ（Redshift、Glue/S3、文書）は COA、AWS外（BigQuery、オンプレ、ClickHouse など）は NAO。エージェントに両方の MCP をつなぐ | **すぐ可能**（設定だけ） | エージェントのルーティング（どちらに聞くか）と、跨りクエリができない点。定義が重複しないよう、領域の境界を明確にすること |
+| B | **NAO を生成器、COA を統制・公開層にする**: NAO の FK推論や SQL attribute を下書きとして使い、COA の Metrics / Ontology に登録する | **自作のブリッジが必要** | Ossie 0.3 → OSI 1.0 の変換、集計式を完全な SELECT に包む処理、`data_source_id` の付与が必要。オントロジーは LinkML 経由で OWL にする（ロスあり） |
+| C | **COA を正にして NAO を回答エンジンにする**: COA の指標とオントロジーを NAO に渡し、NAO の text-to-SQL 精度を活かす | **難しい** | COA の完全な SELECT 文を Ossie の集計式に分解するSQL書き換えが必要。OWL の構造は NAO のモデルに落とすと失われる。ガバナンス（Cedar / Lake Formation）は引き継がれない |
+| D | **NAO を AWS 上で動かす**: Helm で EKS に載せ、モデルは自前ホストの NIM など OpenAI 互換エンドポイントを使う | **可能** | COA と同じアカウントに置けるが、それで連携が生まれるわけではない。Redshift/Athena 用の公式コネクタは無い |
+
+---
+
+## 7. 選び方の目安
+
+- **COA を主にする**: AWS中心である、文書も含めた統制されたナレッジ基盤が要る、OWLや業界オントロジー（FIBO など）や推論が要る、Lake Formation / Cedar で厳密に統制したい。
+- **NAO を主にする**: マルチクラウドやオンプレ、構造化DBの分析QAの精度を最優先する、少ない手間で早く立ち上げたい、Bedrock 以外のモデルを使いたい、ベンダー中立の Ossie で持ち運びたい。
+- **両方使う場合**: パターン A（データ領域で分ける）が最も現実的です。同じテーブル・同じ指標を両方で管理するのは避けるべきです。将来、COA が現行 Ossie（0.3 系以降）に追従すれば、パターン B/C のハードルは大きく下がります。COA の Issue や Ossie のリリース（現状の最新リリースは 0.1.1、開発版は 0.3.0.dev0）を追うことを推奨します。
+
+---
+
+## 8. 調査の範囲と限界
+
+- 各リポジトリの main ブランチ（上表のコミット）を読んだ結果です。COA は「main ではなくリリースタグを使うこと」を推奨しており、タグ版とは差がある可能性があります。
+- ベンチマーク順位は NAO の README の記載で、独自には検証していません。
+- Ossie の互換性判定は静的なコード読解によるもので、実行による検証はしていません（§5.2 の注）。
+- 両社の公式な提携や連携ロードマップに関する記述は、どちらのリポジトリにも見当たりませんでした（相手のプロダクト名への言及もありません）。
