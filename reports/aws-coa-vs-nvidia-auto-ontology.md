@@ -181,7 +181,7 @@
 ### 10.1 Auto Ontology 単体では扱えない
 
 - Auto Ontology の取り込み対象はデータベースだけです。PDF や Word を取り込む機能はありません。
-- 唯一それに近いのが `auto_ontology/conversations/` で、**チャットの会話記録**からナレッジグラフを作る機能です（BEAM ベンチマーク用）。ただし、回答エージェントから使えるようにする部分は `docs/conversation-retrieval-plan.md` で「A plan, not a built thing（計画段階で未実装）」と明記されています。
+- 唯一それに近いのが `auto_ontology/conversations/` で、**チャットの会話記録**からナレッジグラフを作る機能です（BEAM ベンチマーク用）。回答エージェントから使えるようにする部分は、`docs/conversation-retrieval-plan.md` では「A plan, not a built thing（計画段階）」と書かれています。しかし**コード上は 2026-11-24〜25 のコミットで実装済み**です（`react/loop.py` の `retrieve(purpose="conversation")`、既定はオフ）。設計書の記述が古いままになっています（§14 で訂正）。
 
 ### 10.2 NVIDIA が用意している組み合わせ: Deep Researcher Agent Blueprint
 
@@ -332,7 +332,7 @@ NVIDIA は DB 製品を作っていない。各製品が対応している DB �
 | --- | --- | --- | --- |
 | 1. つなぐ | エージェントに MCP を2本つなぐ: NAO（DB の数字）と GraphRAG Toolkit の MCP（文書・グラフ） | COA の Deep Reasoning 相当。例: 「先月の売上は収益認識ポリシーと整合しているか」に、数字と文書の両方で答える | 小（設定のみ。どちらのコードも改造しない） |
 | 2. 橋渡し | 各 NAO 用語・列について文書から該当箇所を検索 → LLM が定義文を書く → `PATCH /api/terms/{id}` や `PATCH /api/terms/{id}/column-attributes/{attr_id}` で説明に書き戻す → NAO の画面で人が確認・認定する | **文書にしか書かれていない意味**（コード値の意味、似た列の使い分けなど）が NAO の SQL 生成に効く。NAO の「直すと即反映され、再生成でも保持される」性質と相性が良い | 中（バッチ処理を1本自作。COA の bridge の仕様が参考になる: `ontologies.md` の「Bridging documents to tables」） |
-| 3. 内蔵 | NAO の回答エージェント自体に文書検索ツールを足す。NAO 自身の設計書 `docs/conversation-retrieval-plan.md`（SQL 以外の情報源を `retrieve` の `purpose` に足す方式。未実装）と同じ形にする | 1回の質問の中で、SQL と文書を行き来して答える | 大（フォークするか、本家に PR を送る。NAO は PR を受け付けている） |
+| 3. 内蔵 | NAO の回答エージェント自体に文書検索ツールを足す。会話記録で実装済みの「SQL 以外の情報源を `retrieve` の `purpose` に足す」方式（`calculation` / `information` / `conversation` の3つの情報源の切り替え）に、文書を4つ目として足す | 1回の質問の中で、SQL と文書を行き来して答える | 大（フォークするか、本家に PR を送る。NAO は PR を受け付けている） |
 
 推奨は **段階1 + 段階2**。段階3は、本家が会話記録向けの拡張を実装するかどうかを見てから判断する。
 
@@ -354,3 +354,38 @@ NVIDIA は DB 製品を作っていない。各製品が対応している DB �
 - **権限の一元管理**。COA は Cedar で文書も DB もまとめて制御する。組み合わせ構成では、NAO の権限と文書側の権限を別々に作る必要がある。GraphRAG Toolkit にはテナント分離はあるが、ユーザー認証・認可は自作になる。
 - **統一された画面**。
 - ここまでの判断は、コードとドキュメントを読んで行ったもので、実際には動かしていない。
+
+---
+
+## 14. COA の Tier1 / 2 / 3 と NAO の対応
+
+### 14.1 対応表
+
+| COA | 中身 | NAO で相当するもの |
+| --- | --- | --- |
+| **Tier1** | 登録済みの指標に名前・同義語で一致したら、保存済みの SQL を**LLM を使わずそのまま実行**する（決定的） | **無い**。登録済みの SQL 定義（SQL attribute、custom analysis）はあるが、`retrieve` が「参考」としてエージェントに見せるだけで、最終的な SQL は毎回 LLM が書く。定義を直接実行する API も無い（API は作成・更新・検証のみ） |
+| **Tier2** | NL→SQL（と NL→SPARQL / Ontop） | **ReAct エージェントの `calculation` 情報源**。これが NAO の本体。SPARQL は無い |
+| **Tier3** | 文書のベクトル検索とグラフ探索を並行して行い、LLM が答えを合成する | **文書を対象とするものは無い**。近いものが2つある。`information` は、カタログやオントロジーについて SQL なしの文章で答える（既定オン）。`conversation` は、過去の会話記録を検索して答える（既定オフ。2026-11-24〜25 に実装） |
+| 振り分け | カスケード: Tier1 → 2 → 3 の順に安い方から試し、確信できたらそこで終了。Tier2 の確信度が 0.3 未満なら Tier3 へ | **振り分け層は無い**。1つの LLM エージェントが毎回ツールを選ぶ（COA の Deep Reasoning モードに近い）。事前の判定には `check_answerable` を使う |
+| （COA には無い） | — | `predict`: KumoRFM による予測（外部サービス） |
+
+根拠:
+
+- `auto_ontology/retrieval/text_to_sql/pipeline.py`（常に ReAct エージェントを通る）
+- `react/mode.py`（ツールは retrieve / run_sql / submit / predict / grep）
+- `text_to_sql/state.py`（`SOURCE_DEFAULTS = {"calculation": True, "information": True, "conversation": False}`）
+- `docs/openapi/auto-ontology-api.json`（SQL attribute と custom analysis には実行用のエンドポイントが無い）
+
+### 14.2 違いが意味すること
+
+- **Tier1 が無いことの影響**: 「今月の売上」のような定番の KPI でも、毎回 LLM が SQL を書く。そのため、同じ質問に対して常に同じ SQL になるという保証が無く、応答時間と LLM のコストも毎回かかる。登録済みの定義はエージェントに渡されるので、COA で言えば「Tier1 で一部だけ一致し、定義を添えて Tier2 に回す」経路が常に走っている状態に近い。
+- **Tier3 が無いことの影響**: 文書を根拠にした回答はできない（§10、§13 の組み合わせで補う）。
+
+### 14.3 NAO で Tier 構成を再現する場合（AWS で完結）
+
+| Tier | 実現方法 |
+| --- | --- |
+| Tier1 相当 | **自作**。質問を NAO の SQL attribute の名前・同義語と照合し、一致したら保存済みの SQL を自前の実行系でそのまま実行する。SQL は `GET /api/sql-attributes/{id}` で取得できる |
+| Tier2 相当 | NAO の ReAct エージェント（`ask_question`） |
+| Tier3 相当 | GraphRAG Toolkit（§13）の MCP |
+| 振り分け | エージェントに任せる（Deep Reasoning 型）か、`check_answerable` の網羅率を使ってカスケードを自作する |
