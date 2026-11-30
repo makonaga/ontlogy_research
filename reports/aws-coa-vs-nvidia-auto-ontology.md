@@ -302,3 +302,55 @@ NVIDIA は DB 製品を作っていない。各製品が対応している DB �
 - SQL 実行エラーを受けて自分で直す仕組み（COA にも `sql_agent.py` がある）
 - 列の値のサンプリング（COA にもある）
 - 文書と DB を横断するエージェント型の回答（COA の Deep Reasoning モード）
+
+---
+
+## 13. COA の文書・グラフ処理を NAO に組み込む（AWS で完結させる前提）
+
+### 13.1 COA の文書・グラフ処理の中身は、独立した OSS ライブラリ
+
+- COA の文書ナレッジグラフ（KG Build）は、AWS が別に公開している **[awslabs/graphrag-toolkit](https://github.com/awslabs/graphrag-toolkit) の `graphrag-lexical-graph`**（Apache-2.0、PyPI で公開）をそのまま使っている。
+  - 該当箇所: `packages/sources/documents/kg-build/requirements.txt` で `graphrag-lexical-graph==3.20.0` に固定。Tier3 の検索も同じライブラリ（`packages/context-manager/pyproject.toml`）。
+- このライブラリ単体でできること（調査コミット `8bb44f4`、2026-11-30）
+  - 文書の読み込み: PDF、DOCX、PPTX、Markdown、CSV、Web など（`indexing/load/readers/providers/`）
+  - グラフストア: **Neptune Database / Neptune Analytics、Neo4j**（contrib に FalkorDB）
+  - ベクトルストア: **OpenSearch Serverless、pgvector、S3 Vectors**、Neptune Analytics
+  - LLM と埋め込み: Bedrock が組み込み済み（他のモデルも拡張で追加できる）
+  - **MCP サーバーを内蔵**（`protocols/mcp_server.py` の `create_mcp_server`）
+  - マルチテナント、継続取り込み、バージョン管理された更新
+- COA 固有で、ライブラリに含まれない部分
+  - 文書の前処理: スキャンPDFを Textract で OCR し、Unstructured でテキスト化する
+  - 文書とテーブルの橋渡し（`bridge_to_tables`）
+  - OWL 化と推論
+  - Cedar による認可
+
+**つまり、COA を移植しなくても、同じライブラリを NAO の横に置けば、COA と同じ方式の文書グラフが手に入る。**
+
+### 13.2 組み込みの3段階
+
+| 段階 | やること | 効果 | 手間 |
+| --- | --- | --- | --- |
+| 1. つなぐ | エージェントに MCP を2本つなぐ: NAO（DB の数字）と GraphRAG Toolkit の MCP（文書・グラフ） | COA の Deep Reasoning 相当。例: 「先月の売上は収益認識ポリシーと整合しているか」に、数字と文書の両方で答える | 小（設定のみ。どちらのコードも改造しない） |
+| 2. 橋渡し | 各 NAO 用語・列について文書から該当箇所を検索 → LLM が定義文を書く → `PATCH /api/terms/{id}` や `PATCH /api/terms/{id}/column-attributes/{attr_id}` で説明に書き戻す → NAO の画面で人が確認・認定する | **文書にしか書かれていない意味**（コード値の意味、似た列の使い分けなど）が NAO の SQL 生成に効く。NAO の「直すと即反映され、再生成でも保持される」性質と相性が良い | 中（バッチ処理を1本自作。COA の bridge の仕様が参考になる: `ontologies.md` の「Bridging documents to tables」） |
+| 3. 内蔵 | NAO の回答エージェント自体に文書検索ツールを足す。NAO 自身の設計書 `docs/conversation-retrieval-plan.md`（SQL 以外の情報源を `retrieve` の `purpose` に足す方式。未実装）と同じ形にする | 1回の質問の中で、SQL と文書を行き来して答える | 大（フォークするか、本家に PR を送る。NAO は PR を受け付けている） |
+
+推奨は **段階1 + 段階2**。段階3は、本家が会話記録向けの拡張を実装するかどうかを見てから判断する。
+
+### 13.3 AWS 上の構成イメージ
+
+```
+[S3: 文書] → GraphRAG Toolkit（ECS / Lambda のバッチ。スキャンPDFは Textract を前段に追加）
+                → Neptune（グラフ）+ OpenSearch Serverless（または Aurora の pgvector）
+[業務DB]   → NAO（EKS / ECS + Aurora PostgreSQL、pgvector）
+橋渡しバッチ: GraphRAG で文書を検索 → Bedrock で定義文を作成 → NAO の API で説明を更新 → 人が認定
+エージェント: MCP で NAO と GraphRAG Toolkit の両方を呼ぶ
+```
+
+- 文書側の LLM は Bedrock。NAO 側の LLM は、EKS の GPU で動かす NIM か、OpenAI 互換ゲートウェイ経由の Bedrock（§9.2 の注意点を参照）。
+
+### 13.4 組み込んでも手に入らないもの
+
+- **OWL の形式オントロジー、推論、SPARQL、FIBO などとの対応付け**。NAO のモデルは OWL ではないので載せられない。
+- **権限の一元管理**。COA は Cedar で文書も DB もまとめて制御する。組み合わせ構成では、NAO の権限と文書側の権限を別々に作る必要がある。GraphRAG Toolkit にはテナント分離はあるが、ユーザー認証・認可は自作になる。
+- **統一された画面**。
+- ここまでの判断は、コードとドキュメントを読んで行ったもので、実際には動かしていない。
