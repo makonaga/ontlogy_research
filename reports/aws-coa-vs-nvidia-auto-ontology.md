@@ -173,3 +173,56 @@
   - AWS 側の Redshift / Athena 用の公式コネクタは無い。
   - 中国リージョンを使う場合は、NVIDIA のホスト型 API（build.nvidia.com）への接続とデータ越境の規制を確認する必要がある。
 - COA は、AWS 側だけで文書検索や OWL が必要になったときの追加候補にとどまる（共通基盤にはならない）。
+
+---
+
+## 10. NVIDIA 側での文書（PDF / Word など）の扱い
+
+### 10.1 Auto Ontology 単体では扱えない
+
+- Auto Ontology の取り込み対象はデータベースだけです。PDF や Word を取り込む機能はありません。
+- 唯一それに近いのが `auto_ontology/conversations/` で、**チャットの会話記録**からナレッジグラフを作る機能です（BEAM ベンチマーク用）。ただし、回答エージェントから使えるようにする部分は `docs/conversation-retrieval-plan.md` で「A plan, not a built thing（計画段階で未実装）」と明記されています。
+
+### 10.2 NVIDIA が用意している組み合わせ: Deep Researcher Agent Blueprint
+
+[NVIDIA-AI-Blueprints/aiq](https://github.com/NVIDIA-AI-Blueprints/aiq)（現名 Deep Researcher Agent Blueprint、調査コミット `951a1a1`、2026-10-10）に、**表データは Auto Ontology、文書は知識層**に任せて、エージェントが両方を使い分ける構成があります。
+
+```
+質問 → Deep Researcher（Data Science Agent）
+        ├─ 表データ   → Auto Ontology（旧名 GSF）: catalog_search / text_to_sql / text_to_pql
+        ├─ 文書       → 知識層（knowledge_search）: 文書のアップロードと検索
+        └─ Web 検索   → Tavily など（任意）
+```
+
+- 設定例は `configs/config_web_data_science_hybrid.yml` です。`gsf`（表データ）と `knowledge_layer`（文書）を同時に有効にしています。
+- 説明は `docs/source/architecture/agents/data-science-agent.md` にあります。
+- **GSF = Auto Ontology である根拠**
+  - apache/ossie-converters の `nvidia/README.md` に「NVIDIA Auto Ontology (formerly GSF)」とある。
+  - `sources/gsf/src/gsf/client.py` が呼ぶ API（`POST /api/question-entity-coverage`、`POST /api/chat/completions` の `target_db` / `prediction`）が、Auto Ontology の OpenAPI と一致する。
+- デプロイ: Helm チャート（`deploy/helm-charts-k8s`）がある。
+- LLM: 既定は NIM。NeMo Agent Toolkit の `_type: openai` で OpenAI 互換の LLM にも切り替えられる。
+
+### 10.3 文書の取り込み方式（知識層のバックエンド）
+
+| バックエンド | 文書の読み取り | GPU | 備考 |
+| --- | --- | --- | --- |
+| `nemo_retriever`（[NVIDIA/NeMo-Retriever](https://github.com/NVIDIA/NeMo-Retriever)、旧 nv-ingest） | **高品質**: 本文、表、グラフ、インフォグラフィック、OCR。PDF / DOCX / PPTX など | 必要（ローカルGPU）。または NVIDIA のホスト型 / 自前ホストの NIM を呼ぶ | 現在も開発が続いている。Helm チャートあり。格納先は LanceDB |
+| `opensearch` | **文字だけ**（pypdf / docx2txt / python-pptx）。表や画像は扱わない | 不要 | OpenSearch を自前で立てれば両クラウドで共通にできる |
+| `llamaindex` | 文字。設定すれば PDF の表（pdfplumber）と画像（VLM でキャプション付け）も読む | 不要（画像には VLM が必要） | 開発・試作向け（ChromaDB） |
+| `foundational_rag` | 高品質 | 必要 | 中身は NVIDIA RAG Blueprint。**2026年10月に非推奨**（新規の本番利用は推奨されない） |
+| `azure_ai_search` | — | — | Azure 専用なので今回は対象外 |
+
+### 10.4 COA の文書処理との違い
+
+| | COA | NVIDIA の組み合わせ |
+| --- | --- | --- |
+| 文書の扱い | 文書から実体と関係を抜き出して**ナレッジグラフ**にする。文書からのオントロジー誘導も、文書の概念とテーブルの対応付け（Bridging documents to tables）もある | 文書は**ベクトル検索（RAG）**として持つ。オントロジーには組み込まない |
+| 表データとの関係 | 1つのオントロジーの中で文書とテーブルがつながる | 文書と表は別々に持ち、エージェントが質問ごとに両方を調べて答えをまとめる |
+| 得意な質問 | 「契約書に書かれた条件」と「DBの売上」を、概念のレベルで結びつける質問 | 「DBで数字を出し、文書で根拠や背景を添える」質問 |
+| クラウド | AWS のみ | Kubernetes があれば AWS / Alibaba Cloud 共通 |
+
+### 10.5 注意点
+
+- 部品が増えます（Deep Researcher + Auto Ontology + 知識層 + ベクトルDB + LLM）。その分、運用の負担も増えます。
+- 表や図を含む PDF やスキャン文書をきちんと読むには、NeMo Retriever（GPU か NVIDIA の API）が必要です。GPU を使わない OpenSearch 方式は文字しか読めません。
+- この組み合わせは、設定ファイルとドキュメントを読んで確認したもので、実際に動かしてはいません。
