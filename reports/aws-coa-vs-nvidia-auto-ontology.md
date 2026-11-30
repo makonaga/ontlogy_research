@@ -261,3 +261,44 @@
   - 文書の読み取り: NeMo Retriever
   - グラフ化: LLM で抽出し、Neo4j などに格納（両クラウドの Kubernetes で自前ホスト）
   - **文書の概念と NAO の用語の対応付け**: 誰も提供していないので、ここは独自開発になる
+
+---
+
+## 12. 前提の訂正: AWS か Alibaba Cloud の「どちらか一方」で完結させる
+
+- **Alibaba Cloud で完結させる場合**、COA はそもそも動かないため、選択肢は NVIDIA 側だけになる。
+- **AWS で完結させる場合**に、両者を比べる意味がある。以下の比較はこの前提で行う。
+
+### 12.1 NVIDIA がサポートする RAG とグラフDB
+
+NVIDIA は DB 製品を作っていない。各製品が対応している DB は次のとおり。
+
+| NVIDIA 製品 | 用途 | 対応 DB | 状態 |
+| --- | --- | --- | --- |
+| Auto Ontology | オントロジー、メタデータ検索 | PostgreSQL + pgvector | 現役 |
+| NeMo Retriever Library | 文書の読み取りと RAG | LanceDB（ライブラリのコードで確認できたのは LanceDB だけ） | 現役（安定版 26.08） |
+| Deep Researcher（知識層） | 文書検索 | OpenSearch（Amazon OpenSearch Serverless の SigV4 にも対応）、ChromaDB | 現役 |
+| RAG Blueprint | 文書 RAG | Elasticsearch（既定）、Milvus（GPU インデックス GPU_CAGRA） | **2026年10月に非推奨** |
+| txt2kg（DGX Spark playbook） | 文書 → ナレッジグラフ | ArangoDB、Neo4j | デモ（GraphRAG は「今後予定」） |
+
+- **RAG**: 現役のサポートがある（NeMo Retriever + DB）。
+- **グラフDB**: 製品レベルのサポートはない。Neptune に当たるものは NVIDIA 側に無い。
+
+### 12.2 NVIDIA が COA に勝る点（機能のみ。AWS で完結させる前提）
+
+| # | NVIDIA の機能 | COA ではどうか（根拠） |
+| --- | --- | --- |
+| 1 | 推定した結合関係を、**実際に JOIN して行が返った場合だけ**採用する | LLM がスキーマの要約や説明文から推定し、人が承認する（`relationship_inferrer.py`、`cross_source_relationship_inferrer.py`）。データで検証する処理は見当たらない |
+| 2 | **クエリ履歴**（Snowflake の `QUERY_HISTORY` など）から、指標の計算式の候補を自動で抽出する | ドキュメントにクエリ履歴を使う記述はない。指標は人が作成するか、OSI ファイルで取り込む |
+| 3 | 運用中のオントロジーを画面や API で直すと**即座に反映**され、次回の自動生成でも直した内容が保たれる | 「An accepted ontology cannot be edited in place」。作り直し（再誘導 → 再承認）が必要 |
+| 4 | **回答できるかを事前に判定**する（`check_answerable` が網羅率を返す。足りなければエージェントがユーザーに聞き返す） | MCP に同等のツールはない（テーブルに紐付かないクラスを Tier2 の対象から外す仕組みはある） |
+| 5 | **商品名や人名を含む質問**でも、値を実データと照合して絞り込める | PII ガードレールが商品名なども `{NAME}` に伏せてしまい、NL→SQL が失敗する場合があると明記されている（serve.md） |
+| 6 | **散らかった DB** への対応: `OLD_ROOMS` / `NEW_ROOMS` のような複製テーブルをファミリーとして区別し、似たテーブルを行数付きで提示する | 該当する機能の記載はない |
+| 7 | text-to-SQL のベンチマーク（BIRD-Interact、BEAVER）で1位（自己申告） | 公開されたベンチマークはない |
+| 8 | 予測の質問に答えられる（KumoRFM）。ただし**外部サービスにテーブルを送る**ため、1つのクラウドで完結させる要件とは両立しない | 予測機能はない |
+
+同等だったため勝る点から外したもの:
+
+- SQL 実行エラーを受けて自分で直す仕組み（COA にも `sql_agent.py` がある）
+- 列の値のサンプリング（COA にもある）
+- 文書と DB を横断するエージェント型の回答（COA の Deep Reasoning モード）
