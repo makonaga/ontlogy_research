@@ -226,3 +226,38 @@
 - 部品が増えます（Deep Researcher + Auto Ontology + 知識層 + ベクトルDB + LLM）。その分、運用の負担も増えます。
 - 表や図を含む PDF やスキャン文書をきちんと読むには、NeMo Retriever（GPU か NVIDIA の API）が必要です。GPU を使わない OpenSearch 方式は文字しか読めません。
 - この組み合わせは、設定ファイルとドキュメントを読んで確認したもので、実際に動かしてはいません。
+
+---
+
+## 11. グラフと RAG はどこに実装されているか（AWS の自社サービスとの対比）
+
+### 11.1 NAO もデータを扱っている（扱わないのは「文書」）
+
+- NAO のオントロジーは、実データを使って作られます。各テーブルから最大 1,000 行をサンプリングし、推定した結合関係は**実際に JOIN して行が返ったときだけ**保存します（`docs/architecture.md`）。
+- 回答のときは、そのオントロジーを地図にして SQL を組み立て、元のデータベースで実行します（README の例では、「売上」を `invoicelines.extendedprice` と解釈し、5 テーブルを JOIN している）。
+- COA も同じで、業務データそのものはグラフに入れません。VKG（Ontop）は「仮想」の名前どおり、元の DB に SQL を投げます。**どちらのオントロジーも「データの地図」であり、データの置き場ではありません。**
+
+### 11.2 部品ごとの対比
+
+| 役割 | COA（AWS の自社サービス） | NVIDIA |
+| --- | --- | --- |
+| オントロジーの保存 | Neptune（RDF グラフDB） | **Postgres の表をグラフとして使う**。ノードは Database / Schema / Table / Column / Sql / CustomAnalysis、エッジは CONTAINS / FOREIGN_KEY / JOIN / SEMANTIC_FK など（`auto_ontology/catalog/constants.py`）。専用のグラフDBは無い |
+| グラフの探索 | SPARQL / openCypher | Postgres から取り出したエッジを Python でたどる（JOIN 経路の最短探索 `find_join_path`、`auto_ontology/dal/attributes.py`） |
+| ベクトル検索（RAG） | OpenSearch Serverless | pgvector（Postgres の拡張）。検索対象は**テーブル・列・用語・SQL定義といったメタデータ**で、文書ではない |
+| 文書の読み取り | Textract + Unstructured | NAO には無い。別製品の NeMo Retriever |
+| 文書 → ナレッジグラフ | Bedrock で抽出 → Neptune（製品の機能） | **製品としては無い**。DGX Spark 向けのデモ `txt2kg`（ArangoDB / Neo4j、GraphRAG は「今後予定」）と、コミュニティのサンプル（GenerativeAIExamples の `community/knowledge_graph_rag`）があるだけ |
+| 文書とテーブルの対応付け | あり（Bridging documents to tables） | **無い**（自作が必要） |
+| LLM | Bedrock | NIM / OpenAI 互換 |
+
+### 11.3 なぜこうなるか
+
+- NVIDIA はクラウド事業者ではないので、DB やストレージのマネージドサービスを持っていません。提供するのは GPU と、モデル・推論ソフト（NIM、NeMo）です。DB 系の部品は OSS（Postgres、LanceDB、Milvus、OpenSearch、ArangoDB / Neo4j）に任せています。
+- **「自社のグラフDB・RAGサービスを持たない」ことと、「どのクラウドでも動く」ことは、同じことの表と裏です。** AWS は自社サービスを束ねているので最初から機能が揃っていますが、そのぶん AWS の外には出られません。
+
+### 11.4 AWS + Alibaba Cloud 共通展開への影響
+
+- 目的が**DB の分析QA**なら、NAO のオントロジーで足りており、意味もある。
+- 目的に**文書をナレッジグラフにして DB のオントロジーとつなぐ**ことまで含むなら、NVIDIA 側にその製品はない。自作が必要になる。
+  - 文書の読み取り: NeMo Retriever
+  - グラフ化: LLM で抽出し、Neo4j などに格納（両クラウドの Kubernetes で自前ホスト）
+  - **文書の概念と NAO の用語の対応付け**: 誰も提供していないので、ここは独自開発になる
