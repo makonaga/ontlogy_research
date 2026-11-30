@@ -141,3 +141,35 @@
 - ベンチマーク順位は NAO の README の記載で、独自には検証していません。
 - Ossie の互換性判定は静的なコード読解によるもので、実行による検証はしていません（§5.2 の注）。
 - 両社の公式な提携や連携ロードマップに関する記述は、どちらのリポジトリにも見当たりませんでした（相手のプロダクト名への言及もありません）。
+
+---
+
+## 9. クラウド依存性・LLM依存性（AWS と Alibaba Cloud に共通の仕組みで展開する前提）
+
+### 9.1 クラウド依存性: NAO が優位
+
+| | COA | NAO |
+| --- | --- | --- |
+| AWS で動くか | ○ | ○（EKS などの Kubernetes、または Docker Compose） |
+| Alibaba Cloud で動くか | **×**（作り直しに近い） | **○**（ACK などの Kubernetes、または Docker Compose） |
+| 根拠 | インフラが AWS CDK で書かれている。Neptune、OpenSearch Serverless、DataZone、Step Functions、Lambda、Bedrock AgentCore、Cognito、DynamoDB、Lake Formation、Athena、Glue を前提にしている。Python パッケージのうち 92 ファイルが boto3 を使う | コンテナ（Next.js / FastAPI）と Postgres + pgvector だけで構成される。Helm チャート（`helm/auto-ontology/`）に pgvector の Postgres も含まれる |
+
+### 9.2 LLM 依存性: NAO が優位（ただし NVIDIA 寄りの前提が残る）
+
+- **COA**: Amazon Bedrock 専用です（既定は Claude 系のモデルID、埋め込みは Cohere Embed v4）。OpenAI 互換 API など他の LLM を呼ぶコードはありません。
+- **NAO**: 既定は NVIDIA NIM（Nemotron）ですが、エンドポイント・APIキー・モデル名を4つのロールごとに差し替えられます。コードで確認した注意点は次のとおりです。
+  1. **チャット**: モデル名が `openai/`、`azure/`、`aws/` で始まる場合だけ `ChatOpenAI`（構造化出力に対応）で呼ばれ、それ以外は `ChatNVIDIA` で呼ばれます（`auto_ontology/utils/llm_invoke.py`）。Qwen などを使う場合は、モデル名を付け替えられる OpenAI 互換ゲートウェイを挟むのが無難です。
+  2. **埋め込み**: OpenAI の `/embeddings` API を使いますが、ベクトルは **2048 次元が前提**で、コードの既定値として固定されています（`auto_ontology/vdb/postgres.py`）。他のモデルを使う場合は次元を合わせる必要があります。
+  3. **リランク**: NVIDIA の ranking 形式か、`/rerank` 形式（`query` / `documents` を送り `relevance_score` を受け取る）の API を使います。オントロジー生成時のブリッジテーブル処理でだけ使われます。
+
+### 9.3 共通展開の推奨構成
+
+- 本体には NAO を使い、Helm で EKS（AWS）と ACK（Alibaba Cloud）に同じ構成で展開する。
+- LLM はどちらかの方式に統一する。
+  - **A. セルフホストで統一**: 両クラウドの GPU ノードで、同じオープンモデル（Nemotron、Qwen など）を NIM / vLLM で動かす。構成も回答品質も揃い、データも外に出ない。
+  - **B. ゲートウェイで各クラウドのLLMを使い分け**: AWS は Bedrock、Alibaba は Model Studio を使う。GPU は不要だが、モデルが違うので回答品質が揃わない。
+- 未確認の点
+  - Alibaba 側のデータベースのうち PolarDB / RDS / AnalyticDB（PostgreSQL / MySQL 互換）は、NAO の PostgreSQL / MySQL コネクタでつながる可能性が高いが、検証していない。MaxCompute のコネクタは無い。
+  - AWS 側の Redshift / Athena 用の公式コネクタは無い。
+  - 中国リージョンを使う場合は、NVIDIA のホスト型 API（build.nvidia.com）への接続とデータ越境の規制を確認する必要がある。
+- COA は、AWS 側だけで文書検索や OWL が必要になったときの追加候補にとどまる（共通基盤にはならない）。
